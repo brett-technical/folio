@@ -8381,15 +8381,17 @@ private slots:
         const QString work = home.filePath("Work");
         QVERIFY(QDir().mkpath(work));
         const QString notePath = work + "/00_note.txt";
-        {
-            QFile f(notePath);
-            QVERIFY(f.open(QIODevice::WriteOnly));
-            f.write("hello");
+        const QString fileA = work + "/01_a.txt";
+        const QString fileB = work + "/02_b.txt";
+        for (const QString &p : {notePath, fileA, fileB}) {
+            QFile out(p);
+            QVERIFY(out.open(QIODevice::WriteOnly));
+            out.write("hello");
         }
         for (int i = 0; i < 30; ++i)
             QVERIFY(QDir().mkpath(work + QStringLiteral("/folder_%1").arg(i, 2, 10, QLatin1Char('0'))));
 
-        FolioWindowFixture f(home.path(), work, QStringLiteral("list"), QSize(900, 500), 31);
+        FolioWindowFixture f(home.path(), work, QStringLiteral("list"), QSize(900, 500), 33);
         QVERIFY(f.ready);
 
         auto rowNamed = [&](const QString &name) -> QQuickItem * {
@@ -8434,6 +8436,132 @@ private slots:
         QGuiApplication::sendEvent(f.window, &release);
         QTRY_VERIFY(!internalDrag->active());
         QTRY_VERIFY(!QFileInfo::exists(notePath));
+
+        // Escape cancels an active drag even when multiple files are selected
+        // (FolderPane's Escape shortcut must not swallow it), so releasing does not move files.
+        list->setProperty("contentY", 0.0);
+        QTest::qWait(50);
+        QQuickItem *rowA = nullptr;
+        QQuickItem *rowB = nullptr;
+        QTRY_VERIFY((rowA = rowNamed("01_a.txt")) != nullptr
+                    && (rowB = rowNamed("02_b.txt")) != nullptr);
+
+        const QPoint ptA = rowA->mapToScene(QPointF(80, rowA->height() / 2)).toPoint();
+        const QPoint ptB = rowB->mapToScene(QPointF(80, rowB->height() / 2)).toPoint();
+        QTest::mouseClick(f.window, Qt::LeftButton, Qt::NoModifier, ptA);
+        QTest::mouseClick(f.window, Qt::LeftButton, Qt::ControlModifier, ptB);
+        QTRY_COMPARE(f.backend->folder()->selectedCount(), 2);
+
+        QTest::mousePress(f.window, Qt::LeftButton, Qt::NoModifier, ptA);
+        const QPoint overFolder(ptA.x(), ptA.y() + 80);
+        QMouseEvent move2(QEvent::MouseMove, QPointF(overFolder), f.window->mapToGlobal(QPointF(overFolder)),
+                          Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+        QGuiApplication::sendEvent(f.window, &move2);
+        QTRY_VERIFY(internalDrag->active());
+        QVERIFY(QGuiApplication::overrideCursor() != nullptr);
+        QCOMPARE(QGuiApplication::overrideCursor()->shape(), Qt::DragMoveCursor);
+
+        QTest::keyClick(f.window, Qt::Key_Escape);
+        QTRY_VERIFY(!internalDrag->active());
+        QVERIFY(QGuiApplication::overrideCursor() == nullptr);
+        QCOMPARE(f.backend->folder()->selectedCount(), 2);
+
+        QMouseEvent releaseAfterCancel(QEvent::MouseButtonRelease, QPointF(overFolder),
+                                       f.window->mapToGlobal(QPointF(overFolder)),
+                                       Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+        QGuiApplication::sendEvent(f.window, &releaseAfterCancel);
+        QTest::qWait(80);
+        QVERIFY(QFileInfo::exists(fileA));
+        QVERIFY(QFileInfo::exists(fileB));
+    }
+
+    void internalDragTracksLongCoastAndDropActionCursor()
+    {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        const QString sourceFile = tmp.filePath("coast.txt");
+        {
+            QFile out(sourceFile);
+            QVERIFY(out.open(QIODevice::WriteOnly));
+            out.write("coast");
+        }
+        QStringList folders;
+        for (int i = 0; i < 60; ++i) {
+            const QString dir = tmp.filePath(QStringLiteral("dir_%1").arg(i, 2, 10, QLatin1Char('0')));
+            QVERIFY(QDir().mkpath(dir));
+            folders.append(dir);
+        }
+
+        Theme theme;
+        FileOps fileOps;
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("fileOps", &fileOps);
+        engine.rootContext()->setContextProperty("testFolders", folders);
+
+        QQmlComponent component(&engine);
+        component.setData(R"(
+            import QtQuick
+            import Folio 1.0
+            Window {
+                id: win
+                width: 300
+                height: 200
+                visible: true
+                InternalDrag { id: dragObj; objectName: "dragObj" }
+                ListView {
+                    id: listView
+                    objectName: "listView"
+                    anchors.fill: parent
+                    acceptedButtons: Qt.NoButton
+                    flickDeceleration: 600
+                    maximumFlickVelocity: 5000
+                    model: testFolders
+                    delegate: Item {
+                        required property string modelData
+                        width: listView.width
+                        height: 40
+                        ItemDrop {
+                            folder: parent.modelData
+                            springs: false
+                        }
+                    }
+                }
+            }
+        )", QUrl::fromLocalFile(sourceFolder() + "/InternalDragCoastTest.qml"));
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        std::unique_ptr<QObject> root(component.create());
+        QVERIFY(root);
+        auto *window = qobject_cast<QQuickWindow *>(root.get());
+        QVERIFY(window);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+
+        auto *dragObj = root->findChild<InternalDrag *>("dragObj");
+        auto *listView = root->findChild<QQuickItem *>("listView");
+        QVERIFY(dragObj && listView);
+
+        const QPointF cursorPos(100, 100);
+        dragObj->start(window, fileOps.uriList({sourceFile}), cursorPos);
+        QVERIFY(dragObj->active());
+        QTRY_VERIFY(!fileOps.dropHint().isEmpty());
+        const QString initialHint = fileOps.dropHint();
+
+        // Trigger wheel tracking, then kick off a flick coast lasting > 400 ms.
+        QWheelEvent wheel(cursorPos, window->mapToGlobal(cursorPos), QPoint(), QPoint(0, -120),
+                          Qt::LeftButton, Qt::NoModifier, Qt::ScrollEnd, false);
+        QGuiApplication::sendEvent(window, &wheel);
+        QMetaObject::invokeMethod(listView, "flick", Q_ARG(qreal, 0.0), Q_ARG(qreal, -1400.0));
+
+        QTest::qWait(450);
+        const QString midCoastHint = fileOps.dropHint();
+        QVERIFY(midCoastHint != initialHint);
+
+        QTest::qWait(500);
+        const QString laterHint = fileOps.dropHint();
+        QVERIFY(laterHint != midCoastHint);
+
+        dragObj->cancel();
+        QVERIFY(!dragObj->active());
     }
 };
 

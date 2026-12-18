@@ -982,6 +982,16 @@ void FileOps::leaveDrop(const QString &folder) {
         endHover();
 }
 
+int FileOps::plannedDropAction(const QList<QUrl> &urls, const QString &folder) const {
+    if (!canDrop(urls, folder))
+        return Qt::IgnoreAction;
+    const Mode mode = dropMode(QGuiApplication::queryKeyboardModifiers());
+    const DropAction action = (folder == m_hoverFolder && urls == m_hoverUrls)
+        ? (mode == Drop ? m_hoverUnkeyed : mode == Move ? Moves : Copies)
+        : dropAction(localPaths(urls), folder, mode);
+    return action == Moves ? Qt::MoveAction : Qt::CopyAction;
+}
+
 void FileOps::endHover() {
     if (m_hoverFolder.isEmpty())
         return;

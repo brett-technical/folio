@@ -66,11 +66,13 @@ DropArea {
         hovering = ""
     }
     function hover(drag, entered) {
-        drag.accepted = takes(drag)
-        if (!drag.accepted) {
+        const action = takes(drag) ? fileOps.plannedDropAction(drag.urls, folder) : Qt.IgnoreAction
+        if (action === Qt.IgnoreAction) {
+            drag.accepted = false
             unhover()
             return
         }
+        drag.accept(action)
         if (entered || hovering !== folder || !fileOps.dropHint) {
             if (hovering.length > 0 && hovering !== folder)
                 fileOps.leaveDrop(hovering)

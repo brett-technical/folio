@@ -592,6 +592,8 @@ Rectangle {
                     id: pinDrop
                     anchors.fill: parent
                     keys: ["text/uri-list"]
+                    onEntered: (drag) => drag.accept(Qt.LinkAction)
+                    onPositionChanged: (drag) => drag.accept(Qt.LinkAction)
                     onDropped: (drop) => {
                         for (const path of fileOps.localPaths(drop.urls)) {
                             const problem = places.pin(path)

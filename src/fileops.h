@@ -126,6 +126,10 @@ public:
     // drop there would do, following Ctrl and Shift as they're pressed.
     Q_INVOKABLE void hoverDrop(const QList<QUrl> &urls, const QString &folder);
     Q_INVOKABLE void leaveDrop(const QString &folder);
+    // The Qt::DropAction that dropInto(urls, folder) would perform right now
+    // (MoveAction, CopyAction, or IgnoreAction), following same-drive and
+    // Ctrl/Shift rules.
+    Q_INVOKABLE int plannedDropAction(const QList<QUrl> &urls, const QString &folder) const;
     // Files as a text/uri-list, for dragging them somewhere, and back from
     // dropped URLs to the paths of the local ones. QUrl escapes what a
     // path may hold but a URI can't (a "#" or "?" in a name).

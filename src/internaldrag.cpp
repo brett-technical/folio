@@ -13,36 +13,40 @@
 #include <QRectF>
 #include <QUrl>
 #include <QWheelEvent>
+#include <QtMath>
 
 namespace {
 
 constexpr int kScrollReplayIntervalMs = 30;
-constexpr int kScrollReplayMaxTicks = 10;
+// Wait a few ticks after motion stops so KineticScroll's initial ease-out has
+// started and settled before stopping the replay timer.
+constexpr int kScrollSettleTicks = 6;
 
-void sendDragEnter(QQuickWindow *window, const QPointF &pos, Qt::DropActions actions,
-                   const QMimeData *data, Qt::MouseButtons buttons, Qt::KeyboardModifiers mods,
-                   bool *accepted) {
+struct DragResult {
+    bool accepted = false;
+    Qt::DropAction action = Qt::IgnoreAction;
+};
+
+DragResult sendDragEnter(QQuickWindow *window, const QPointF &pos, Qt::DropActions actions,
+                         const QMimeData *data, Qt::MouseButtons buttons, Qt::KeyboardModifiers mods) {
 #if QT_VERSION >= QT_VERSION_CHECK(6, 12, 0)
     QDragEnterEvent ev(pos, actions, data, buttons, mods);
 #else
     QDragEnterEvent ev(pos.toPoint(), actions, data, buttons, mods);
 #endif
     QCoreApplication::sendEvent(window, &ev);
-    if (accepted)
-        *accepted = ev.isAccepted();
+    return {ev.isAccepted(), ev.dropAction()};
 }
 
-void sendDragMove(QQuickWindow *window, const QPointF &pos, Qt::DropActions actions,
-                  const QMimeData *data, Qt::MouseButtons buttons, Qt::KeyboardModifiers mods,
-                  bool *accepted) {
+DragResult sendDragMove(QQuickWindow *window, const QPointF &pos, Qt::DropActions actions,
+                        const QMimeData *data, Qt::MouseButtons buttons, Qt::KeyboardModifiers mods) {
 #if QT_VERSION >= QT_VERSION_CHECK(6, 12, 0)
     QDragMoveEvent ev(pos, actions, data, buttons, mods);
 #else
     QDragMoveEvent ev(pos.toPoint(), actions, data, buttons, mods);
 #endif
     QCoreApplication::sendEvent(window, &ev);
-    if (accepted)
-        *accepted = ev.isAccepted();
+    return {ev.isAccepted(), ev.dropAction()};
 }
 
 void sendDrop(QQuickWindow *window, const QPointF &pos, Qt::DropActions actions,
@@ -55,13 +59,7 @@ void sendDrop(QQuickWindow *window, const QPointF &pos, Qt::DropActions actions,
 
 InternalDrag::InternalDrag(QObject *parent) : QObject(parent) {
     m_scrollReplayTimer.setInterval(kScrollReplayIntervalMs);
-    connect(&m_scrollReplayTimer, &QTimer::timeout, this, [this]() {
-        if (!m_active || --m_scrollReplayTicks < 0) {
-            m_scrollReplayTimer.stop();
-            return;
-        }
-        replayMove();
-    });
+    connect(&m_scrollReplayTimer, &QTimer::timeout, this, &InternalDrag::pollScrollReplay);
 }
 
 InternalDrag::~InternalDrag() {
@@ -90,37 +88,108 @@ void InternalDrag::start(QQuickWindow *window, const QString &uriList, const QPo
     m_modifiers = QGuiApplication::keyboardModifiers();
     m_active = true;
 
-    m_window->installEventFilter(this);
+    if (auto *app = QCoreApplication::instance())
+        app->installEventFilter(this);
     emit activeChanged();
     emit positionChanged();
 
-    bool accepted = false;
     m_synthesizing = true;
-    sendDragEnter(m_window, m_position, m_actions, m_mimeData.get(), m_buttons, m_modifiers, &accepted);
+    sendDragEnter(m_window, m_position, m_actions, m_mimeData.get(), m_buttons, m_modifiers);
+    const DragResult res = sendDragMove(m_window, m_position, m_actions, m_mimeData.get(), m_buttons, m_modifiers);
     m_synthesizing = false;
-    updateCursor(accepted, m_modifiers);
+    if (m_active)
+        updateCursor(res.accepted, res.action);
 }
 
 void InternalDrag::cancel() {
     finish(true);
 }
 
+bool InternalDrag::belongsToWindow(QObject *obj) const {
+    if (!m_window || !obj)
+        return false;
+    if (obj == m_window)
+        return true;
+    if (const auto *item = qobject_cast<const QQuickItem *>(obj))
+        return item->window() == m_window;
+    return false;
+}
+
+void InternalDrag::trackFlickablesUnderCursor() {
+    m_watchedFlickables.clear();
+    if (!m_window || !m_window->contentItem())
+        return;
+
+    QVector<QQuickItem *> stack{m_window->contentItem()};
+    while (!stack.isEmpty()) {
+        QQuickItem *item = stack.takeLast();
+        if (!item || !item->isVisible())
+            continue;
+        if (item->inherits("QQuickFlickable")) {
+            const QPointF local = item->mapFromScene(m_position);
+            if (item->boundingRect().contains(local)) {
+                m_watchedFlickables.push_back({
+                    item,
+                    item->property("contentX").toReal(),
+                    item->property("contentY").toReal(),
+                });
+            }
+        }
+        for (QQuickItem *child : item->childItems())
+            stack.push_back(child);
+    }
+}
+
+void InternalDrag::pollScrollReplay() {
+    if (!m_active || !m_window) {
+        m_scrollReplayTimer.stop();
+        return;
+    }
+
+    bool stillMoving = false;
+    for (WatchedFlickable &wf : m_watchedFlickables) {
+        if (!wf.item)
+            continue;
+        const qreal x = wf.item->property("contentX").toReal();
+        const qreal y = wf.item->property("contentY").toReal();
+        const bool moved = qAbs(x - wf.lastX) > 0.25 || qAbs(y - wf.lastY) > 0.25;
+        wf.lastX = x;
+        wf.lastY = y;
+        if (moved || wf.item->property("moving").toBool() || wf.item->property("flicking").toBool())
+            stillMoving = true;
+    }
+
+    replayMove();
+
+    if (stillMoving) {
+        m_scrollIdleTicks = 0;
+    } else if (++m_scrollIdleTicks >= kScrollSettleTicks) {
+        m_scrollReplayTimer.stop();
+        m_watchedFlickables.clear();
+    }
+}
+
 void InternalDrag::replayMove() {
     if (!m_active || !m_window || !m_mimeData || m_synthesizing)
         return;
     m_modifiers = QGuiApplication::keyboardModifiers();
-    bool accepted = false;
     m_synthesizing = true;
-    sendDragMove(m_window, m_position, m_actions, m_mimeData.get(), m_buttons, m_modifiers, &accepted);
+    const DragResult res = sendDragMove(m_window, m_position, m_actions, m_mimeData.get(), m_buttons, m_modifiers);
     m_synthesizing = false;
     if (m_active)
-        updateCursor(accepted, m_modifiers);
+        updateCursor(res.accepted, res.action);
 }
 
-void InternalDrag::updateCursor(bool accepted, Qt::KeyboardModifiers modifiers) {
-    const Qt::CursorShape shape = !accepted
-        ? Qt::ForbiddenCursor
-        : (modifiers & Qt::ControlModifier) ? Qt::DragCopyCursor : Qt::DragMoveCursor;
+void InternalDrag::updateCursor(bool accepted, Qt::DropAction action) {
+    Qt::CursorShape shape = Qt::ForbiddenCursor;
+    if (accepted) {
+        if (action == Qt::LinkAction)
+            shape = Qt::DragLinkCursor;
+        else if (action == Qt::CopyAction)
+            shape = Qt::DragCopyCursor;
+        else
+            shape = Qt::DragMoveCursor;
+    }
     if (m_cursorOverridden) {
         QGuiApplication::changeOverrideCursor(QCursor(shape));
     } else {
@@ -138,13 +207,14 @@ void InternalDrag::clearCursor() {
 
 void InternalDrag::finish(bool sendLeave) {
     m_scrollReplayTimer.stop();
-    m_scrollReplayTicks = 0;
+    m_scrollIdleTicks = 0;
+    m_watchedFlickables.clear();
     const bool wasActive = m_active;
     QPointer<QQuickWindow> win = m_window;
 
     m_active = false;
-    if (win)
-        win->removeEventFilter(this);
+    if (auto *app = QCoreApplication::instance())
+        app->removeEventFilter(this);
     m_window = nullptr;
     clearCursor();
 
@@ -161,11 +231,48 @@ void InternalDrag::finish(bool sendLeave) {
 }
 
 bool InternalDrag::eventFilter(QObject *watched, QEvent *event) {
-    if (!m_active || m_synthesizing || watched != m_window)
+    if (!m_active || m_synthesizing || !m_window)
         return false;
 
     switch (event->type()) {
+    case QEvent::ShortcutOverride: {
+        // Claim ShortcutOverride while dragging so Escape cancels the drag
+        // instead of activating FolderPane's Escape shortcut, and ordinary
+        // file shortcuts cannot fire mid-drag.
+        if (belongsToWindow(watched)) {
+            event->accept();
+            return true;
+        }
+        return false;
+    }
+
+    case QEvent::KeyPress: {
+        if (!belongsToWindow(watched))
+            return false;
+        const auto *ke = static_cast<QKeyEvent *>(event);
+        if (ke->key() == Qt::Key_Escape) {
+            cancel();
+            return true;
+        }
+        if (ke->key() == Qt::Key_Control || ke->key() == Qt::Key_Shift) {
+            QMetaObject::invokeMethod(this, &InternalDrag::replayMove, Qt::QueuedConnection);
+            return false;
+        }
+        return true;
+    }
+
+    case QEvent::KeyRelease: {
+        if (!belongsToWindow(watched))
+            return false;
+        const auto *ke = static_cast<QKeyEvent *>(event);
+        if (ke->key() == Qt::Key_Control || ke->key() == Qt::Key_Shift)
+            QMetaObject::invokeMethod(this, &InternalDrag::replayMove, Qt::QueuedConnection);
+        return false;
+    }
+
     case QEvent::MouseMove: {
+        if (watched != m_window)
+            return false;
         const auto *me = static_cast<QMouseEvent *>(event);
         m_position = me->position();
         m_buttons = me->buttons();
@@ -184,20 +291,22 @@ bool InternalDrag::eventFilter(QObject *watched, QEvent *event) {
             return false;
         }
 
-        bool accepted = false;
         m_synthesizing = true;
-        sendDragMove(m_window, m_position, m_actions, m_mimeData.get(), m_buttons, m_modifiers, &accepted);
+        const DragResult res = sendDragMove(m_window, m_position, m_actions, m_mimeData.get(), m_buttons, m_modifiers);
         m_synthesizing = false;
         if (m_active)
-            updateCursor(accepted, m_modifiers);
+            updateCursor(res.accepted, res.action);
         return true;
     }
 
     case QEvent::Wheel: {
+        if (watched != m_window)
+            return false;
         // Let the wheel event scroll the ListView/GridView/Sidebar underneath,
-        // then replay the drag position as the view scrolls so DropAreas track
-        // whichever folder moves under the held cursor.
-        m_scrollReplayTicks = kScrollReplayMaxTicks;
+        // and keep replaying the drag position while any flickable under the
+        // pointer continues easing or coasting.
+        trackFlickablesUnderCursor();
+        m_scrollIdleTicks = 0;
         if (!m_scrollReplayTimer.isActive())
             m_scrollReplayTimer.start();
         QMetaObject::invokeMethod(this, &InternalDrag::replayMove, Qt::QueuedConnection);
@@ -205,6 +314,8 @@ bool InternalDrag::eventFilter(QObject *watched, QEvent *event) {
     }
 
     case QEvent::MouseButtonRelease: {
+        if (watched != m_window)
+            return false;
         const auto *me = static_cast<QMouseEvent *>(event);
         if (me->button() != Qt::LeftButton)
             return false;
@@ -222,33 +333,16 @@ bool InternalDrag::eventFilter(QObject *watched, QEvent *event) {
         finish(false);
         if (win && mime) {
             m_synthesizing = true;
-            sendDragMove(win, pos, actions, mime.get(), buttons, mods, nullptr);
+            sendDragMove(win, pos, actions, mime.get(), buttons, mods);
             sendDrop(win, pos, actions, mime.get(), buttons, mods);
             m_synthesizing = false;
         }
         return false;
     }
 
-    case QEvent::KeyPress: {
-        const auto *ke = static_cast<QKeyEvent *>(event);
-        if (ke->key() == Qt::Key_Escape) {
-            cancel();
-            return true;
-        }
-        if (ke->key() == Qt::Key_Control || ke->key() == Qt::Key_Shift)
-            QMetaObject::invokeMethod(this, &InternalDrag::replayMove, Qt::QueuedConnection);
-        return false;
-    }
-
-    case QEvent::KeyRelease: {
-        const auto *ke = static_cast<QKeyEvent *>(event);
-        if (ke->key() == Qt::Key_Control || ke->key() == Qt::Key_Shift)
-            QMetaObject::invokeMethod(this, &InternalDrag::replayMove, Qt::QueuedConnection);
-        return false;
-    }
-
     case QEvent::WindowDeactivate:
-        cancel();
+        if (watched == m_window)
+            cancel();
         return false;
 
     default:

@@ -3,8 +3,10 @@
 #include <QObject>
 #include <QPointF>
 #include <QPointer>
+#include <QQuickItem>
 #include <QQuickWindow>
 #include <QTimer>
+#include <QVector>
 #include <memory>
 
 class QMimeData;
@@ -38,20 +40,30 @@ protected:
     bool eventFilter(QObject *watched, QEvent *event) override;
 
 private:
+    struct WatchedFlickable {
+        QPointer<QQuickItem> item;
+        qreal lastX = 0.0;
+        qreal lastY = 0.0;
+    };
+
+    bool belongsToWindow(QObject *obj) const;
+    void trackFlickablesUnderCursor();
+    void pollScrollReplay();
     void replayMove();
-    void updateCursor(bool accepted, Qt::KeyboardModifiers modifiers);
+    void updateCursor(bool accepted, Qt::DropAction action);
     void clearCursor();
     void finish(bool sendLeave);
 
     QPointer<QQuickWindow> m_window;
     std::unique_ptr<QMimeData> m_mimeData;
     QPointF m_position;
-    Qt::DropActions m_actions = Qt::CopyAction | Qt::LinkAction;
+    Qt::DropActions m_actions = Qt::MoveAction | Qt::CopyAction | Qt::LinkAction;
     Qt::MouseButtons m_buttons = Qt::LeftButton;
     Qt::KeyboardModifiers m_modifiers = Qt::NoModifier;
     bool m_active = false;
     bool m_synthesizing = false;
     bool m_cursorOverridden = false;
     QTimer m_scrollReplayTimer;
-    int m_scrollReplayTicks = 0;
+    QVector<WatchedFlickable> m_watchedFlickables;
+    int m_scrollIdleTicks = 0;
 };
