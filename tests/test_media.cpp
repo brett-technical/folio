@@ -707,6 +707,28 @@ private slots:
         host.root->setProperty("helpVisible", true);
         QCoreApplication::processEvents();
         QVERIFY2(host.warnings.isEmpty(), qPrintable(host.warnings.join("\n")));
+
+        auto *window = qobject_cast<QQuickWindow *>(host.root.get());
+        QVERIFY(window);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        QQuickItem *search = nullptr;
+        auto findSearch = [&]() { return window->findChild<QQuickItem *>("helpSearchField"); };
+        QTRY_VERIFY((search = findSearch()) != nullptr);
+        QTRY_VERIFY(search->hasActiveFocus());
+
+        // Typing a multi-word query with Space and '?' in PreviewWindow stays in
+        // the Help search field instead of triggering Space-to-close or '?' toggle.
+        for (const QChar ch : QStringLiteral("zoom in"))
+            QTest::keyClick(window, ch.toLatin1());
+        QTRY_COMPARE(search->property("text").toString(), QStringLiteral("zoom in"));
+        QVERIFY(window->property("helpVisible").toBool());
+
+        QTest::keyClick(window, Qt::Key_Question);
+        QTRY_COMPARE(search->property("text").toString(), QStringLiteral("zoom in?"));
+        QVERIFY(window->property("helpVisible").toBool());
+
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!window->property("helpVisible").toBool());
     }
 
     void previewClosesWhenItsFileIsOpened()

@@ -8348,6 +8348,72 @@ private slots:
         QTRY_VERIFY(empty->isVisible());
         QVERIFY(visibleDescriptions().isEmpty());
     }
+
+    void mainWindowHelpOverlayFiltersRealKeyInput()
+    {
+        QTemporaryDir home;
+        QVERIFY(home.isValid());
+        const QString work = home.filePath("Work");
+        QVERIFY(QDir().mkpath(work));
+
+        FolioWindowFixture f(home.path(), work, QStringLiteral("list"), QSize(1100, 700), 0);
+        QVERIFY(f.ready);
+
+        // Press '?' to open the Help overlay inside Main.qml.
+        QTest::keyClick(f.window, Qt::Key_Question);
+        QTRY_VERIFY(f.window->property("helpVisible").toBool());
+
+        QQuickItem *search = nullptr;
+        QTRY_VERIFY((search = f.window->findChild<QQuickItem *>("helpSearchField")) != nullptr);
+        QTRY_VERIFY(search->hasActiveFocus());
+
+        auto visibleDescriptions = [&]() {
+            QStringList out;
+            QQuickItem *help = search->parentItem();
+            while (help && help->parentItem() && !help->property("filteredGroups").isValid())
+                help = help->parentItem();
+            if (!help)
+                return out;
+            QList<QQuickItem *> stack{help};
+            while (!stack.isEmpty()) {
+                QQuickItem *item = stack.takeLast();
+                if (item->objectName() == "shortcutDescription" && item->isVisible())
+                    out.append(item->property("text").toString());
+                for (QQuickItem *child : item->childItems())
+                    stack << child;
+            }
+            return out;
+        };
+
+        auto typeText = [](QWindow *win, const QString &text) {
+            for (const QChar ch : text)
+                QTest::keyClick(win, ch.toLatin1());
+        };
+
+        // Multi-word typing with a space filters live without losing focus or closing Help.
+        typeText(f.window, QStringLiteral("new folder"));
+        QTRY_COMPARE(search->property("text").toString(), QStringLiteral("new folder"));
+        QVERIFY(f.window->property("helpVisible").toBool());
+        QTRY_COMPARE(visibleDescriptions(), QStringList{QStringLiteral("New folder")});
+
+        // Typing '?' while the query is non-empty appends '?' instead of toggling Help closed.
+        QTest::keyClick(f.window, Qt::Key_Question);
+        QTRY_COMPARE(search->property("text").toString(), QStringLiteral("new folder?"));
+        QVERIFY(f.window->property("helpVisible").toBool());
+
+        // Escape always closes the Help overlay.
+        QTest::keyClick(f.window, Qt::Key_Escape);
+        QTRY_VERIFY(!f.window->property("helpVisible").toBool());
+
+        // Re-opening starts fresh and '?' on an empty search box closes Help again.
+        QTest::keyClick(f.window, Qt::Key_Question);
+        QTRY_VERIFY(f.window->property("helpVisible").toBool());
+        QTRY_VERIFY((search = f.window->findChild<QQuickItem *>("helpSearchField")) != nullptr);
+        QTRY_VERIFY(search->hasActiveFocus());
+        QCOMPARE(search->property("text").toString(), QString());
+        QTest::keyClick(f.window, Qt::Key_Question);
+        QTRY_VERIFY(!f.window->property("helpVisible").toBool());
+    }
 };
 
 QTEST_MAIN(UiTests)

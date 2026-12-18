@@ -227,7 +227,14 @@ Rectangle {
                 Layout.fillWidth: true
                 placeholderText: qsTr("Search %1").arg(qsTr("Keyboard shortcuts"))
                 onTextChanged: flick.contentY = 0
-                Keys.onPressed: (event) => overlay.scrollBy(event)
+                Keys.onPressed: (event) => {
+                    if (event.text === "?" && searchField.text.length === 0) {
+                        overlay.dismissed()
+                        event.accepted = true
+                        return
+                    }
+                    overlay.scrollBy(event)
+                }
             }
         }
 
