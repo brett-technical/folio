@@ -241,6 +241,7 @@ Item {
     // Like the tiles: dragged, a row is a file for the sidebar or another
     // app. The window carries the drag (see FileDrag).
     DragHandler {
+        id: rowDrag
         target: null
         enabled: row.kind !== "item"
         // Dragging a selected item takes the whole selection along. The list
@@ -249,6 +250,7 @@ Item {
         // its right end when mirrored.
         onActiveChanged: if (active && row.Window.window && row.Window.window.drags)
             row.Window.window.drags.startItem(row.path, row.selected, row.dragImage,
-                Qt.point(LayoutMirroring.enabled ? row.width : 0, 0), backend.folder)
+                Qt.point(LayoutMirroring.enabled ? row.width : 0, 0), backend.folder,
+                rowDrag.centroid.scenePosition)
     }
 }

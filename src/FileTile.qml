@@ -180,13 +180,15 @@ Item {
 
         // A plugin's item isn't a file to hand anywhere.
         DragHandler {
+            id: tileDrag
             target: null
             enabled: tile.kind !== "item"
             // Dragging a selected item takes the whole selection along. The list
             // is built as the drag starts, not again on every change of selection.
             onActiveChanged: if (active && tile.Window.window && tile.Window.window.drags)
                 tile.Window.window.drags.startItem(tile.path, tile.selected, tile.dragImage,
-                    Qt.point(artBox.width / 2, artBox.height / 2), backend.folder)
+                    Qt.point(artBox.width / 2, artBox.height / 2), backend.folder,
+                    tileDrag.centroid.scenePosition)
         }
 
         TapHandler {

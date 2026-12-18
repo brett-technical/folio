@@ -8266,6 +8266,175 @@ private slots:
         QTest::keyClick(f.window, Qt::Key_Down);
         QTRY_VERIFY(!backBtn->property("pointerHovered").toBool());
     }
+
+    void internalDragAllowsWheelScrollAndDrops()
+    {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        auto createFile = [](const QString &path, const QByteArray &bytes) {
+            QFile f(path);
+            if (f.open(QIODevice::WriteOnly))
+                f.write(bytes);
+        };
+        const QString sourceFile = tmp.filePath("note.txt");
+        createFile(sourceFile, "hello");
+        QStringList folders;
+        for (int i = 0; i < 30; ++i) {
+            const QString dir = tmp.filePath(QStringLiteral("folder_%1").arg(i, 2, 10, QLatin1Char('0')));
+            QVERIFY(QDir().mkpath(dir));
+            folders.append(dir);
+        }
+
+        Theme theme;
+        FileOps fileOps;
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("fileOps", &fileOps);
+        engine.rootContext()->setContextProperty("testFolders", folders);
+
+        QQmlComponent component(&engine);
+        component.setData(R"(
+            import QtQuick
+            import Folio 1.0
+            Window {
+                id: win
+                width: 300
+                height: 200
+                visible: true
+                property alias dragObj: dragObj
+                property alias listView: listView
+                property int promotedCount: 0
+                InternalDrag {
+                    id: dragObj
+                    objectName: "dragObj"
+                    onPromoteToExternal: win.promotedCount += 1
+                }
+                ListView {
+                    id: listView
+                    objectName: "listView"
+                    anchors.fill: parent
+                    acceptedButtons: Qt.NoButton
+                    model: testFolders
+                    KineticScroll { target: listView }
+                    delegate: Item {
+                        required property string modelData
+                        width: listView.width
+                        height: 40
+                        ItemDrop {
+                            folder: parent.modelData
+                            springs: false
+                        }
+                    }
+                }
+            }
+        )", QUrl::fromLocalFile(sourceFolder() + "/InternalDragScrollTest.qml"));
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        std::unique_ptr<QObject> root(component.create());
+        QVERIFY(root);
+        auto *window = qobject_cast<QQuickWindow *>(root.get());
+        QVERIFY(window);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+
+        auto *dragObj = root->findChild<InternalDrag *>("dragObj");
+        auto *listView = root->findChild<QQuickItem *>("listView");
+        QVERIFY(dragObj && listView);
+
+        const QPointF cursorPos(100, 100);
+        dragObj->start(window, fileOps.uriList({sourceFile}), cursorPos);
+        QVERIFY(dragObj->active());
+
+        // Scroll down with a discrete wheel event while dragging.
+        QWheelEvent wheel(cursorPos, window->mapToGlobal(cursorPos), QPoint(), QPoint(0, -360),
+                          Qt::LeftButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+        QGuiApplication::sendEvent(window, &wheel);
+        QTRY_VERIFY(listView->property("contentY").toReal() > 150.0);
+
+        // Wait briefly for the scroll animation to settle, then release to drop.
+        QTest::qWait(160);
+        const qreal scrolledY = listView->property("contentY").toReal();
+        const int expectedIdx = qBound(0, int((scrolledY + cursorPos.y()) / 40.0), folders.size() - 1);
+
+        QMouseEvent release(QEvent::MouseButtonRelease, cursorPos, window->mapToGlobal(cursorPos),
+                            Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+        QGuiApplication::sendEvent(window, &release);
+        QVERIFY(!dragObj->active());
+        QTRY_VERIFY(QFileInfo::exists(folders.at(expectedIdx) + "/note.txt"));
+        QVERIFY(!QFileInfo::exists(sourceFile));
+
+        // Dragging outside the window bounds promotes to an external drag.
+        const QString secondFile = tmp.filePath("other.txt");
+        createFile(secondFile, "world");
+        dragObj->start(window, fileOps.uriList({secondFile}), cursorPos);
+        QVERIFY(dragObj->active());
+        const QPointF outside(-20, 100);
+        QMouseEvent moveOut(QEvent::MouseMove, outside, window->mapToGlobal(outside),
+                            Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+        QGuiApplication::sendEvent(window, &moveOut);
+        QVERIFY(!dragObj->active());
+        QCOMPARE(window->property("promotedCount").toInt(), 1);
+    }
+
+    void mainWindowDragFromFileRowAllowsWheelScrollAndDrops()
+    {
+        QTemporaryDir home;
+        QVERIFY(home.isValid());
+        const QString work = home.filePath("Work");
+        QVERIFY(QDir().mkpath(work));
+        const QString notePath = work + "/00_note.txt";
+        {
+            QFile f(notePath);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("hello");
+        }
+        for (int i = 0; i < 30; ++i)
+            QVERIFY(QDir().mkpath(work + QStringLiteral("/folder_%1").arg(i, 2, 10, QLatin1Char('0'))));
+
+        FolioWindowFixture f(home.path(), work, QStringLiteral("list"), QSize(900, 500), 31);
+        QVERIFY(f.ready);
+
+        auto rowNamed = [&](const QString &name) -> QQuickItem * {
+            return findVisibleItem(f.pane, [&](QQuickItem *it) {
+                return it->property("name").toString() == name
+                       && it->metaObject()->indexOfProperty("pointerHovered") >= 0;
+            });
+        };
+
+        QQuickItem *noteRow = nullptr;
+        QTRY_VERIFY((noteRow = rowNamed("00_note.txt")) != nullptr);
+        auto *list = findVisibleItem(f.pane, [](QQuickItem *it) {
+            return it->inherits("QQuickListView");
+        });
+        QVERIFY(list);
+
+        auto *internalDrag = f.window->findChild<InternalDrag *>("internalDrag");
+        auto *ghost = f.window->findChild<QQuickItem *>("internalDragGhost");
+        QVERIFY(internalDrag && ghost);
+
+        const QPoint startPt = noteRow->mapToScene(QPointF(80, noteRow->height() / 2)).toPoint();
+        QTest::mouseMove(f.window, startPt);
+        QTest::mousePress(f.window, Qt::LeftButton, Qt::NoModifier, startPt);
+        const QPoint dragPt(startPt.x(), startPt.y() + 40);
+        QMouseEvent move1(QEvent::MouseMove, QPointF(dragPt), f.window->mapToGlobal(QPointF(dragPt)),
+                          Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+        QGuiApplication::sendEvent(f.window, &move1);
+        QTRY_VERIFY(internalDrag->active());
+        QVERIFY(ghost->parentItem() != nullptr);
+
+        // Scroll down with mouse wheel while left button is still held.
+        QWheelEvent wheel(QPointF(dragPt), f.window->mapToGlobal(QPointF(dragPt)),
+                          QPoint(), QPoint(0, -480),
+                          Qt::LeftButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+        QGuiApplication::sendEvent(f.window, &wheel);
+        QTRY_VERIFY(list->property("contentY").toReal() > 150.0);
+        QTest::qWait(180);
+
+        // Release over whatever folder scrolled under dragPt.
+        QMouseEvent release(QEvent::MouseButtonRelease, QPointF(dragPt), f.window->mapToGlobal(QPointF(dragPt)),
+                            Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+        QGuiApplication::sendEvent(f.window, &release);
+        QTRY_VERIFY(!internalDrag->active());
+        QTRY_VERIFY(!QFileInfo::exists(notePath));
+    }
 };
 
 QTEST_MAIN(UiTests)

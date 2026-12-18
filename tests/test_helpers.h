@@ -35,6 +35,7 @@
 #include "foldermodel.h"
 #include "helddrag.h"
 #include "inputmode.h"
+#include "internaldrag.h"
 #include "kineticscroll.h"
 #include "notifications.h"
 #include "places.h"
@@ -701,6 +702,7 @@ protected slots:
         qmlRegisterType<DragPicture>("Folio", 1, 0, "DragPicture");
         qmlRegisterType<KineticScroll>("Folio", 1, 0, "KineticScroll");
         qmlRegisterType<HeldDrag>("Folio", 1, 0, "HeldDrag");
+        qmlRegisterType<InternalDrag>("Folio", 1, 0, "InternalDrag");
         InputMode::registerQml();
         // Capture host state once and isolate XDG_CONFIG_HOME before any test
         // can construct Theme, Translator, or QSettings.
