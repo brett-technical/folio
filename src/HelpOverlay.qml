@@ -10,23 +10,37 @@ Rectangle {
     id: overlay
 
     signal dismissed()
+    readonly property bool searching: searchField.text.length > 0
 
     color: Qt.rgba(0, 0, 0, 0.55)
+
+    Component.onCompleted: searchField.forceActiveFocus()
+    onActiveFocusChanged: if (activeFocus) searchField.forceActiveFocus()
+
+    function scrollBy(event) {
+        if (event.key === Qt.Key_Tab || event.key === Qt.Key_Backtab) {
+            event.accepted = true
+            return true
+        }
+        const page = flick.height - 40
+        const by = { [Qt.Key_Up]: -40, [Qt.Key_Down]: 40, [Qt.Key_PageUp]: -page, [Qt.Key_PageDown]: page }[event.key]
+        if (by === undefined)
+            return false
+        flick.contentY = Math.max(0, Math.min(Math.max(0, flick.contentHeight - flick.height), flick.contentY + by))
+        event.accepted = true
+        return true
+    }
 
     // ↑ ↓, Page Up, Page Down, Home and End, for a window too short for it
     // all. Tab stays here too, rather than going on to a button behind the
     // overlay.
     Keys.onPressed: (event) => {
-        if (event.key === Qt.Key_Tab || event.key === Qt.Key_Backtab) {
-            event.accepted = true
+        if (scrollBy(event))
             return
-        }
-        const page = flick.height - 40
-        const by = { [Qt.Key_Up]: -40, [Qt.Key_Down]: 40, [Qt.Key_PageUp]: -page, [Qt.Key_PageDown]: page,
-                     [Qt.Key_Home]: -flick.contentHeight, [Qt.Key_End]: flick.contentHeight }[event.key]
+        const by = { [Qt.Key_Home]: -flick.contentHeight, [Qt.Key_End]: flick.contentHeight }[event.key]
         if (by === undefined)
             return
-        flick.contentY = Math.max(0, Math.min(flick.contentHeight - flick.height, flick.contentY + by))
+        flick.contentY = Math.max(0, Math.min(Math.max(0, flick.contentHeight - flick.height), flick.contentY + by))
         event.accepted = true
     }
 
@@ -91,6 +105,47 @@ Rectangle {
         ]}
     ]
 
+    function keySearchText(ways) {
+        const parts = []
+        for (const way of ways) {
+            for (const token of way) {
+                const clean = token.startsWith("~") ? token.slice(1) : token
+                parts.push(clean)
+                if (clean.includes("⏎"))
+                    parts.push("enter return")
+                if (clean.includes("←"))
+                    parts.push("left arrow")
+                if (clean.includes("→"))
+                    parts.push("right arrow")
+                if (clean.includes("↑"))
+                    parts.push("up arrow")
+                if (clean.includes("↓"))
+                    parts.push("down arrow")
+            }
+        }
+        return parts.join(" ").toLowerCase()
+    }
+
+    readonly property var filteredGroups: {
+        const raw = searchField.text.trim().toLowerCase()
+        if (raw.length === 0)
+            return groups
+        const terms = raw.split(/\s+/).filter(t => t.length > 0)
+        const out = []
+        for (const group of groups) {
+            const titleText = group.title.toLowerCase()
+            const matched = []
+            for (const shortcut of group.shortcuts) {
+                const haystack = titleText + " " + shortcut[0].toLowerCase() + " " + keySearchText(shortcut[1])
+                if (terms.every(term => haystack.includes(term)))
+                    matched.push(shortcut)
+            }
+            if (matched.length > 0)
+                out.push({ title: group.title, shortcuts: matched })
+        }
+        return out
+    }
+
     // As many columns as fit cleanly at the current text scale, capped at the
     // number of groups, and balanced so the tallest column is about as short as
     // it can be. Each column takes its natural width when there is room, and
@@ -103,7 +158,7 @@ Rectangle {
     readonly property int availableWidth: Math.max(0, width - cardMargin * 2 - cardPadding * 2)
     // Sized for the longest English row ("Search by extension, alone or after a name" plus its keycaps).
     readonly property int minColumnWidth: Math.round(520 * theme.textScale)
-    readonly property int columnCount: Math.max(1, Math.min(3, groups.length,
+    readonly property int columnCount: Math.max(1, Math.min(3, filteredGroups.length,
         Math.floor((availableWidth + columnGap) / (minColumnWidth + columnGap))))
     readonly property var columns: {
         const columns = [], lengths = []
@@ -111,14 +166,14 @@ Rectangle {
             columns.push([])
             lengths.push(0)
         }
-        const ordered = columnCount > 1 ? [...groups].sort((a, b) => b.shortcuts.length - a.shortcuts.length) : groups
+        const ordered = columnCount > 1 ? [...filteredGroups].sort((a, b) => b.shortcuts.length - a.shortcuts.length) : filteredGroups
         for (const group of ordered) {
             const shortest = lengths.indexOf(Math.min(...lengths))
             columns[shortest].push(group)
             lengths[shortest] += group.shortcuts.length + 2
         }
         if (columnCount > 1) {
-            const rank = g => groups.indexOf(g)
+            const rank = g => filteredGroups.indexOf(g)
             for (const c of columns)
                 c.sort((a, b) => rank(a) - rank(b))
             columns.sort((a, b) => rank(a[0]) - rank(b[0]))
@@ -131,8 +186,10 @@ Rectangle {
     Rectangle {
         id: card
         anchors.centerIn: parent
-        width: Math.min(parent.width - overlay.cardMargin * 2, Math.ceil(content.implicitWidth) + overlay.cardPadding * 2)
-        height: Math.min(parent.height - overlay.cardMargin * 2, Math.ceil(content.implicitHeight) + overlay.cardPadding * 2)
+        readonly property int bodyWidth: Math.max(Math.ceil(content.implicitWidth), Math.min(overlay.availableWidth, overlay.minColumnWidth))
+        width: Math.min(parent.width - overlay.cardMargin * 2, bodyWidth + overlay.cardPadding * 2)
+        height: Math.min(parent.height - overlay.cardMargin * 2,
+            Math.ceil(headerBox.implicitHeight + content.implicitHeight) + overlay.cardPadding * 2 + 16)
         color: theme.background
         border.width: 1
         border.color: Qt.alpha(theme.foreground, 0.16)
@@ -140,12 +197,49 @@ Rectangle {
         // Clicks inside don't dismiss it.
         MouseArea { anchors.fill: parent }
 
+        ColumnLayout {
+            id: headerBox
+            anchors.top: parent.top
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.topMargin: overlay.cardPadding
+            anchors.leftMargin: overlay.cardPadding
+            anchors.rightMargin: overlay.cardPadding
+            spacing: 12
+
+            RowLayout {
+                Layout.fillWidth: true
+                FolioText {
+                    Layout.fillWidth: true
+                    horizontalAlignment: Text.AlignLeft
+                    text: qsTr("Keyboard shortcuts")
+                    color: theme.brightForeground
+                    size: 16
+                    font.weight: Font.DemiBold
+                    elide: Text.ElideRight
+                }
+                FolioText { text: qsTr("Escape closes"); color: theme.secondaryForeground; size: 12 }
+            }
+
+            PlainField {
+                id: searchField
+                objectName: "helpSearchField"
+                Layout.fillWidth: true
+                placeholderText: qsTr("Search %1").arg(qsTr("Keyboard shortcuts"))
+                onTextChanged: flick.contentY = 0
+                Keys.onPressed: (event) => overlay.scrollBy(event)
+            }
+        }
+
         Flickable {
             id: flick
-            anchors.fill: parent
-            anchors.topMargin: overlay.cardPadding
+            anchors.top: headerBox.bottom
+            anchors.topMargin: 16
+            anchors.bottom: parent.bottom
             anchors.bottomMargin: overlay.cardPadding
+            anchors.left: parent.left
             anchors.leftMargin: overlay.cardPadding / 2
+            anchors.right: parent.right
             anchors.rightMargin: overlay.cardPadding / 2
             contentWidth: width
             contentHeight: Math.ceil(content.implicitHeight)
@@ -161,20 +255,7 @@ Rectangle {
 
                 RowLayout {
                     Layout.fillWidth: true
-                    FolioText {
-                        Layout.fillWidth: true
-                        horizontalAlignment: Text.AlignLeft
-                        text: qsTr("Keyboard shortcuts")
-                        color: theme.brightForeground
-                        size: 16
-                        font.weight: Font.DemiBold
-                        elide: Text.ElideRight
-                    }
-                    FolioText { text: qsTr("Escape closes"); color: theme.secondaryForeground; size: 12 }
-                }
-
-                RowLayout {
-                    Layout.fillWidth: true
+                    visible: overlay.filteredGroups.length > 0
                     spacing: overlay.columnGap
                     Repeater {
                         model: overlay.columns
@@ -190,6 +271,18 @@ Rectangle {
                             }
                         }
                     }
+                }
+
+                FolioText {
+                    objectName: "helpEmptyState"
+                    visible: overlay.filteredGroups.length === 0
+                    Layout.fillWidth: true
+                    Layout.topMargin: 8
+                    Layout.bottomMargin: 8
+                    horizontalAlignment: Text.AlignHCenter
+                    text: qsTr("No matches")
+                    color: theme.secondaryForeground
+                    size: 13
                 }
             }
         }

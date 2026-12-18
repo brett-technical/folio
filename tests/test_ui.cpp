@@ -8266,6 +8266,88 @@ private slots:
         QTest::keyClick(f.window, Qt::Key_Down);
         QTRY_VERIFY(!backBtn->property("pointerHovered").toBool());
     }
+
+    void helpOverlayFiltersShortcutsAsYouType()
+    {
+        Theme theme;
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty("theme", &theme);
+
+        QQmlComponent component(&engine);
+        component.setData(R"(
+            import QtQuick
+            Window {
+                width: 900
+                height: 600
+                visible: true
+                HelpOverlay {
+                    id: help
+                    objectName: "help"
+                    anchors.fill: parent
+                }
+            }
+        )", QUrl::fromLocalFile(sourceFolder() + "/HelpFilterTest.qml"));
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        std::unique_ptr<QObject> root(component.create());
+        QVERIFY(root);
+        auto *window = qobject_cast<QQuickWindow *>(root.get());
+        QVERIFY(window);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+
+        auto *help = window->findChild<QQuickItem *>("help");
+        auto *search = window->findChild<QQuickItem *>("helpSearchField");
+        auto *empty = window->findChild<QQuickItem *>("helpEmptyState");
+        QVERIFY(help && search && empty);
+        QTRY_VERIFY(search->hasActiveFocus());
+        QVERIFY(!empty->isVisible());
+
+        // The search field sits above the scrollable shortcuts area without overlapping it.
+        QQuickItem *flick = nullptr;
+        {
+            QList<QQuickItem *> stack{help};
+            while (!stack.isEmpty() && !flick) {
+                QQuickItem *item = stack.takeLast();
+                if (item->inherits("QQuickFlickable"))
+                    flick = item;
+                for (QQuickItem *child : item->childItems())
+                    stack << child;
+            }
+        }
+        QVERIFY(flick);
+        const QPointF searchBottom = search->mapToScene(QPointF(0, search->height()));
+        const QPointF flickTop = flick->mapToScene(QPointF(0, 0));
+        QVERIFY(searchBottom.y() <= flickTop.y());
+
+        auto visibleDescriptions = [&]() {
+            QStringList out;
+            QList<QQuickItem *> stack{help};
+            while (!stack.isEmpty()) {
+                QQuickItem *item = stack.takeLast();
+                if (item->objectName() == "shortcutDescription" && item->isVisible())
+                    out.append(item->property("text").toString());
+                for (QQuickItem *child : item->childItems())
+                    stack << child;
+            }
+            return out;
+        };
+
+        const int totalCount = visibleDescriptions().size();
+        QVERIFY(totalCount > 20);
+
+        search->setProperty("text", QStringLiteral("rename"));
+        QTRY_COMPARE(visibleDescriptions(), QStringList{QStringLiteral("Rename")});
+        QVERIFY(!empty->isVisible());
+
+        search->setProperty("text", QStringLiteral("f2"));
+        QTRY_COMPARE(visibleDescriptions(), QStringList{QStringLiteral("Rename")});
+
+        search->setProperty("text", QStringLiteral("ctrl shift n"));
+        QTRY_VERIFY(visibleDescriptions().contains(QStringLiteral("New folder")));
+
+        search->setProperty("text", QStringLiteral("zzzznotashortcut"));
+        QTRY_VERIFY(empty->isVisible());
+        QVERIFY(visibleDescriptions().isEmpty());
+    }
 };
 
 QTEST_MAIN(UiTests)
